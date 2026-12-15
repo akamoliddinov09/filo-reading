@@ -1,0 +1,6 @@
+{
+  "name": "Folio — Reading Comprehension Studio",
+  "description": "Upload PDF articles, read and summarize section by section in Lora typography, and receive a full-article comprehension comparison saved to your personal project library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

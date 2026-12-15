@@ -1,0 +1,151 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Lora", Georgia, "Times New Roman", serif;
+  --font-serif: "Lora", Georgia, "Times New Roman", serif;
+  --font-mono: "Lora", Georgia, "Times New Roman", serif;
+}
+
+@layer base {
+  html,
+  body,
+  button,
+  input,
+  textarea,
+  select {
+    font-family: "Lora", Georgia, "Times New Roman", serif;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+}
+
+.editorial-drop-cap::first-letter {
+  float: left;
+  font-size: 3.35rem;
+  line-height: 0.84;
+  font-weight: 600;
+  padding-right: 0.65rem;
+  padding-top: 0.25rem;
+  color: #1D2D44;
+}
+
+.dark .editorial-drop-cap::first-letter {
+  color: #F1F5F9;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle blinking editorial caret */
+@keyframes folio-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.folio-caret {
+  animation: folio-caret-blink 1.05s infinite;
+}
+
+/* Subtle editorial paper highlight washes (Light & Dark paired) */
+.folio-hl-gold {
+  background-color: rgba(234, 179, 8, 0.2);
+  border-bottom: 1.5px solid rgba(180, 120, 12, 0.45);
+  padding: 0.04em 0.14em;
+  border-radius: 3px;
+}
+
+.dark .folio-hl-gold {
+  background-color: rgba(251, 191, 36, 0.22);
+  border-bottom: 1.5px solid rgba(251, 191, 36, 0.55);
+}
+
+.folio-hl-sage {
+  background-color: rgba(21, 122, 86, 0.14);
+  border-bottom: 1.5px solid rgba(21, 122, 86, 0.45);
+  padding: 0.04em 0.14em;
+  border-radius: 3px;
+}
+
+.dark .folio-hl-sage {
+  background-color: rgba(52, 211, 153, 0.18);
+  border-bottom: 1.5px solid rgba(52, 211, 153, 0.52);
+}
+
+.folio-hl-lapis {
+  background-color: rgba(59, 130, 246, 0.14);
+  border-bottom: 1.5px solid rgba(37, 99, 235, 0.45);
+  padding: 0.04em 0.14em;
+  border-radius: 3px;
+}
+
+.dark .folio-hl-lapis {
+  background-color: rgba(147, 197, 253, 0.22);
+  border-bottom: 1.5px solid rgba(147, 197, 253, 0.55);
+}
+
+.folio-diff-covered {
+  background-color: rgba(21, 122, 86, 0.14);
+  border-bottom: 1.5px solid rgba(21, 122, 86, 0.48);
+  padding: 0.04em 0.14em;
+  border-radius: 3px;
+}
+
+.dark .folio-diff-covered {
+  background-color: rgba(52, 211, 153, 0.18);
+  border-bottom: 1.5px solid rgba(52, 211, 153, 0.52);
+}
+
+.folio-diff-missed {
+  background-color: rgba(180, 83, 9, 0.13);
+  border-bottom: 1.5px dashed rgba(180, 83, 9, 0.6);
+  padding: 0.04em 0.14em;
+  border-radius: 3px;
+}
+
+.dark .folio-diff-missed {
+  background-color: rgba(251, 191, 36, 0.18);
+  border-bottom: 1.5px dashed rgba(251, 191, 36, 0.62);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  header,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

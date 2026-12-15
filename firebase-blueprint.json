@@ -1,0 +1,394 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private reader account profile and personal study streak metrics isolated strictly to its owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "streakDays": {
+          "type": "integer"
+        },
+        "longestStreak": {
+          "type": "integer"
+        },
+        "lastStudyDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "totalFocusMinutes": {
+          "type": "integer"
+        },
+        "recentStudyDays": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "streakDays",
+        "longestStreak",
+        "lastStudyDate",
+        "totalFocusMinutes",
+        "recentStudyDays",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReadingProject": {
+      "title": "ReadingProject",
+      "description": "A personal reading comprehension project created from an uploaded PDF, pasted text, or editorial essay.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "author": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["pdf", "text", "sample"]
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "estimatedTotalMinutes": {
+          "type": "integer"
+        },
+        "focusMinutes": {
+          "type": "integer"
+        },
+        "partCount": {
+          "type": "integer"
+        },
+        "completedPartsCount": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["reading", "evaluated", "archived"]
+        },
+        "overallScore": {
+          "type": "integer"
+        },
+        "comprehensionLevel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "author",
+        "topic",
+        "sourceType",
+        "fileName",
+        "overview",
+        "estimatedTotalMinutes",
+        "focusMinutes",
+        "partCount",
+        "completedPartsCount",
+        "status",
+        "overallScore",
+        "comprehensionLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReadingPart": {
+      "title": "ReadingPart",
+      "description": "A sequential section of an article along with the reader's written summary.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 320
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30000
+        },
+        "focusPrompt": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "readingMinutes": {
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "wordCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "index",
+        "title",
+        "subtitle",
+        "content",
+        "focusPrompt",
+        "readingMinutes",
+        "summary",
+        "wordCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReadingAnnotation": {
+      "title": "ReadingAnnotation",
+      "description": "A highlight, margin note, or saved contextual vocabulary entry linked to a section of a reading project.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partIndex": {
+          "type": "integer"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["highlight", "note", "vocab"]
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "tint": {
+          "type": "string",
+          "enum": ["gold", "sage", "lapis"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "partId",
+        "partIndex",
+        "ownerId",
+        "kind",
+        "quote",
+        "note",
+        "tint",
+        "createdAt"
+      ]
+    },
+    "ComprehensionEvaluation": {
+      "title": "ComprehensionEvaluation",
+      "description": "Immutable comprehension evaluation comparing the reader's summaries against the full article, including diff anchors.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "overallScore": {
+          "type": "integer"
+        },
+        "comprehensionLevel": {
+          "type": "string",
+          "enum": [
+            "Deep Synthesis",
+            "Strong Understanding",
+            "Developing Grasp",
+            "Surface Reading"
+          ]
+        },
+        "headlineVerdict": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "overallConclusion": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "dimensions": {
+          "type": "object"
+        },
+        "strengths": {
+          "type": "array"
+        },
+        "missedConcepts": {
+          "type": "array"
+        },
+        "misconceptions": {
+          "type": "array"
+        },
+        "partComparisons": {
+          "type": "array"
+        },
+        "recommendations": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "overallScore",
+        "comprehensionLevel",
+        "headlineVerdict",
+        "overallConclusion",
+        "dimensions",
+        "strengths",
+        "missedConcepts",
+        "misconceptions",
+        "partComparisons",
+        "recommendations",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user account profiles and study streak stats accessible exclusively by the authenticated owner."
+    },
+    "/projects/{projectId}": {
+      "schema": {
+        "$ref": "#/entities/ReadingProject"
+      },
+      "description": "Personal reading comprehension study projects scoped strictly to ownerId."
+    },
+    "/projects/{projectId}/parts/{partId}": {
+      "schema": {
+        "$ref": "#/entities/ReadingPart"
+      },
+      "description": "Sequential article sections and user summaries belonging to a reading project."
+    },
+    "/projects/{projectId}/annotations/{annotationId}": {
+      "schema": {
+        "$ref": "#/entities/ReadingAnnotation"
+      },
+      "description": "Highlights, margin notes, and saved vocabulary lookups belonging to a reading project."
+    },
+    "/projects/{projectId}/evaluations/{evaluationId}": {
+      "schema": {
+        "$ref": "#/entities/ComprehensionEvaluation"
+      },
+      "description": "Immutable full-article comprehension comparison evaluations for a reading project."
+    }
+  }
+}

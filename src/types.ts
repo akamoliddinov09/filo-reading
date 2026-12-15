@@ -19,7 +19,7 @@ export type ComprehensionLevel =
 export type AlignmentRating = 'Strong' | 'Partial' | 'Needs Review';
 
 /**
- * Verbatim validation constants synchronized with firebase-blueprint.json & firestore.rules.
+ * Validation limits shared between client storage and API payloads.
  */
 export const SCHEMA_LIMITS = {
   ID_MAX: 128,

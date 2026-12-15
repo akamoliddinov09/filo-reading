@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { EvaluationView } from './components/EvaluationView';
@@ -9,7 +8,6 @@ import { ReadingStudio } from './components/ReadingStudio';
 import { TopBar, type AppView } from './components/TopBar';
 import { UploadView } from './components/UploadView';
 import type { CuratedSampleArticle } from './data/sampleArticles';
-import { auth, signInWithGoogle, signOutUser } from './firebase';
 import {
   archiveReadingProject,
   countWords,
@@ -18,11 +16,11 @@ import {
   deleteAnnotation,
   deleteReadingProject,
   listUserProjects,
+  loadLocalProfile,
   loadProjectWorkspace,
   recordStudyActivity,
   savePartSummary,
   saveProjectEvaluation,
-  syncUserProfile,
 } from './services/projectService';
 import type {
   AnnotationKind,
@@ -48,15 +46,10 @@ function readInitialTheme(): ThemeMode {
 
 function FolioApp() {
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
-  const [user, setUser] = useState<User | null>(null);
-  const [userProfile, setUserProfile] = useState<UserStudyProfile | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-
+  const [userProfile, setUserProfile] = useState<UserStudyProfile>(() => loadLocalProfile());
   const [view, setView] = useState<AppView>('landing');
   const [projects, setProjects] = useState<ReadingProject[]>([]);
-  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [loadingProjects, setLoadingProjects] = useState(true);
   const [creatingSampleId, setCreatingSampleId] = useState<string | null>(null);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
 
@@ -86,81 +79,39 @@ function FolioApp() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      setLoadingProjects(true);
+      try {
+        const items = await listUserProjects();
+        if (!active) return;
+        setProjects(items);
+        if (items.length > 0) {
+          setView('library');
+        }
+      } catch (err) {
+        if (!active) return;
+        setGlobalError(
+          err instanceof Error ? err.message : 'Unable to load your saved reading projects.'
+        );
+      } finally {
+        if (active) setLoadingProjects(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleToggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  const refreshProjects = useCallback(async (uid: string) => {
-    setLoadingProjects(true);
-    setGlobalError(null);
-    try {
-      const items = await listUserProjects(uid);
-      setProjects(items);
-    } catch (err) {
-      setGlobalError(
-        err instanceof Error ? err.message : 'Unable to load your reading projects.'
-      );
-    } finally {
-      setLoadingProjects(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-
-      if (nextUser) {
-        setView((prev) => (prev === 'landing' ? 'library' : prev));
-        try {
-          const profile = await syncUserProfile(nextUser);
-          setUserProfile(profile);
-        } catch (err) {
-          console.error('Failed to sync profile:', err);
-        }
-        await refreshProjects(nextUser.uid);
-      } else {
-        setUserProfile(null);
-        setProjects([]);
-        setActiveProject(null);
-        setActiveParts([]);
-        setActiveAnnotations([]);
-        setActiveEvaluations([]);
-        setView('landing');
-      }
-    });
-    return unsubscribe;
-  }, [refreshProjects]);
-
-  const handleSignIn = async () => {
-    setSigningIn(true);
-    setAuthError(null);
-    try {
-      await signInWithGoogle();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in was cancelled.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
-      }
-    } finally {
-      setSigningIn(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    try {
-      await signOutUser();
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : 'Could not sign out.');
-    }
-  };
-
   const handleLogStudyActivity = useCallback(
     async (minutesToAdd: number, targetProject?: ReadingProject | null) => {
-      if (!user || !userProfile) return;
       try {
         const res = await recordStudyActivity({
-          uid: user.uid,
           currentProfile: userProfile,
           projectId: targetProject?.id,
           currentProjectFocusMinutes: targetProject?.focusMinutes ?? 0,
@@ -182,7 +133,7 @@ function FolioApp() {
         console.error('Failed to record study streak/focus:', err);
       }
     },
-    [user, userProfile]
+    [userProfile]
   );
 
   const handleCreateProject = async (params: {
@@ -190,9 +141,7 @@ function FolioApp() {
     sourceType: ProjectSourceType;
     fileName: string;
   }) => {
-    if (!user) return;
     const { project, parts } = await createReadingProject({
-      uid: user.uid,
       article: params.article,
       sourceType: params.sourceType,
       fileName: params.fileName,
@@ -210,7 +159,6 @@ function FolioApp() {
   };
 
   const handleStartSample = async (sample: CuratedSampleArticle) => {
-    if (!user) return;
     setCreatingSampleId(sample.id);
     setGlobalError(null);
     try {
@@ -232,12 +180,11 @@ function FolioApp() {
     projectId: string,
     targetTab: 'studio' | 'evaluation' = 'studio'
   ) => {
-    if (!user) return;
     setLoadingWorkspace(true);
     setGlobalError(null);
     setEvaluationError(null);
     try {
-      const workspace = await loadProjectWorkspace(user.uid, projectId);
+      const workspace = await loadProjectWorkspace(projectId);
       setActiveProject(workspace.project);
       setActiveParts(workspace.parts);
       setActiveAnnotations(workspace.annotations);
@@ -262,11 +209,10 @@ function FolioApp() {
   };
 
   const handleDeleteProject = async (projectId: string) => {
-    if (!user) return;
     setDeletingProjectId(projectId);
     setGlobalError(null);
     try {
-      await deleteReadingProject(user.uid, projectId);
+      await deleteReadingProject(projectId);
       setProjects((prev) => prev.filter((p) => p.id !== projectId));
       if (activeProject?.id === projectId) {
         setActiveProject(null);
@@ -322,9 +268,8 @@ function FolioApp() {
     note: string;
     tint: HighlightTint;
   }) => {
-    if (!user || !activeProject) return;
+    if (!activeProject) return;
     const created = await createAnnotation({
-      uid: user.uid,
       projectId: activeProject.id,
       ...params,
     });
@@ -338,7 +283,7 @@ function FolioApp() {
   };
 
   const handleRunEvaluation = async () => {
-    if (!user || !activeProject) return;
+    if (!activeProject) return;
     setEvaluating(true);
     setEvaluationError(null);
 
@@ -364,7 +309,6 @@ function FolioApp() {
       }
 
       const saved = await saveProjectEvaluation({
-        uid: user.uid,
         projectId: activeProject.id,
         evaluation: data as EvaluationResult,
       });
@@ -413,25 +357,19 @@ function FolioApp() {
     }
   };
 
-  const displayName =
-    user?.displayName?.split(' ')[0] || user?.email?.split('@')[0] || 'Reader';
+  const navigateTo = (next: AppView) => {
+    setGlobalError(null);
+    setView(next);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#0C1422] text-[#1D2D44] dark:text-[#F1F5F9] transition-colors duration-200">
       <TopBar
-        user={user}
-        authReady={authReady}
         currentView={view}
         hasActiveProject={activeProject !== null}
         hasEvaluation={activeEvaluations.length > 0}
-        signingIn={signingIn}
-        onNavigate={(next) => {
-          setGlobalError(null);
-          setView(next);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        onSignIn={() => void handleSignIn()}
-        onSignOut={() => void handleSignOut()}
+        onNavigate={navigateTo}
       />
 
       {globalError && (
@@ -449,11 +387,7 @@ function FolioApp() {
         </div>
       )}
 
-      {!authReady ? (
-        <main className="max-w-[1280px] mx-auto px-6 py-24 text-center">
-          <p className="text-base text-[#52657D] dark:text-[#94A3B8]">Preparing Folio…</p>
-        </main>
-      ) : loadingWorkspace ? (
+      {loadingWorkspace ? (
         <main className="max-w-[1280px] mx-auto px-6 py-24 text-center">
           <p className="text-base text-[#52657D] dark:text-[#94A3B8]">
             Opening your reading project…
@@ -461,7 +395,7 @@ function FolioApp() {
         </main>
       ) : (
         <AnimatePresence mode="wait">
-          {!user || view === 'landing' ? (
+          {view === 'landing' ? (
             <motion.div
               key="view-landing"
               initial={{ opacity: 0 }}
@@ -471,10 +405,11 @@ function FolioApp() {
             >
               <LandingView
                 theme={theme}
-                signingIn={signingIn}
-                authError={authError}
+                creatingSampleId={creatingSampleId}
                 onToggleTheme={handleToggleTheme}
-                onSignIn={() => void handleSignIn()}
+                onStartUpload={() => navigateTo('upload')}
+                onOpenLibrary={() => navigateTo('library')}
+                onStartSample={(sample) => void handleStartSample(sample)}
               />
             </motion.div>
           ) : view === 'upload' ? (
@@ -486,7 +421,7 @@ function FolioApp() {
               transition={{ duration: 0.2 }}
             >
               <UploadView
-                onBack={() => setView('library')}
+                onBack={() => navigateTo('library')}
                 onArticleReady={handleCreateProject}
               />
             </motion.div>
@@ -508,13 +443,13 @@ function FolioApp() {
                 evaluating={evaluating}
                 evaluationError={evaluationError}
                 onToggleTheme={handleToggleTheme}
-                onBackToLibrary={() => setView('library')}
+                onBackToLibrary={() => navigateTo('library')}
                 onSaveSummary={handleSavePartSummary}
                 onAddAnnotation={handleAddAnnotation}
                 onDeleteAnnotation={handleDeleteAnnotation}
                 onCommitFocusMinutes={(mins) => void handleLogStudyActivity(mins, activeProject)}
                 onRunEvaluation={handleRunEvaluation}
-                onOpenEvaluation={() => setView('evaluation')}
+                onOpenEvaluation={() => navigateTo('evaluation')}
               />
             </motion.div>
           ) : view === 'evaluation' && activeProject ? (
@@ -538,10 +473,9 @@ function FolioApp() {
                   if (typeof partIndex === 'number') {
                     setStudioInitialPartIndex(partIndex);
                   }
-                  setView('studio');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                  navigateTo('studio');
                 }}
-                onBackToLibrary={() => setView('library')}
+                onBackToLibrary={() => navigateTo('library')}
                 onReEvaluate={handleRunEvaluation}
                 onArchiveProject={handleArchiveProject}
               />
@@ -555,7 +489,6 @@ function FolioApp() {
               transition={{ duration: 0.2 }}
             >
               <LibraryView
-                userName={displayName}
                 userProfile={userProfile}
                 theme={theme}
                 projects={projects}
@@ -563,7 +496,7 @@ function FolioApp() {
                 creatingSampleId={creatingSampleId}
                 deletingProjectId={deletingProjectId}
                 onToggleTheme={handleToggleTheme}
-                onStartUpload={() => setView('upload')}
+                onStartUpload={() => navigateTo('upload')}
                 onOpenProject={(id, tab) => void handleOpenProject(id, tab)}
                 onDeleteProject={(id) => void handleDeleteProject(id)}
                 onStartSample={(sample) => void handleStartSample(sample)}

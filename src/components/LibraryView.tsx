@@ -18,7 +18,6 @@ import type { ReadingProject, ThemeMode, UserStudyProfile } from '../types';
 import { ScoreTrendChart, StreakRhythmStrip } from './AnalyticsVisuals';
 
 interface LibraryViewProps {
-  userName: string;
   userProfile: UserStudyProfile | null;
   theme: ThemeMode;
   projects: ReadingProject[];
@@ -40,7 +39,6 @@ function formatDate(d?: Date | null): string {
 }
 
 export function LibraryView({
-  userName,
   userProfile,
   theme,
   projects,
@@ -98,10 +96,10 @@ export function LibraryView({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-10 border-b border-[#E2E8F0] dark:border-[#1E2C40]">
         <div>
           <p className="text-xs tracking-wide text-[#157A56] dark:text-[#34D399] font-medium mb-2">
-            Personal Study Archive
+            Saved Automatically on This Device
           </p>
           <h1 className="text-3xl lg:text-4xl font-medium text-[#1D2D44] dark:text-[#F1F5F9]">
-            {userName}’s Reading Library
+            Your Reading Library
           </h1>
         </div>
 

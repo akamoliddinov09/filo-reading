@@ -10,16 +10,17 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
-import { CURATED_SAMPLES } from '../data/sampleArticles';
+import { CURATED_SAMPLES, type CuratedSampleArticle } from '../data/sampleArticles';
 import type { ThemeMode } from '../types';
 import { ComprehensionRadarChart } from './AnalyticsVisuals';
 
 interface LandingViewProps {
   theme: ThemeMode;
-  signingIn: boolean;
-  authError: string | null;
+  creatingSampleId: string | null;
   onToggleTheme: () => void;
-  onSignIn: () => void;
+  onStartUpload: () => void;
+  onOpenLibrary: () => void;
+  onStartSample: (sample: CuratedSampleArticle) => void;
 }
 
 const ENGRAVING_HERO = '/src/assets/images/classical_academy_engraving_1797357363774.jpg';
@@ -75,10 +76,11 @@ function formatDemoClock(totalSeconds: number): string {
 
 export function LandingView({
   theme,
-  signingIn,
-  authError,
+  creatingSampleId,
   onToggleTheme,
-  onSignIn,
+  onStartUpload,
+  onOpenLibrary,
+  onStartSample,
 }: LandingViewProps) {
   const typedWord = useTypewriterWord(ROTATING_WORDS);
   const [previewTab, setPreviewTab] = useState<StudioPreviewTab>('read');
@@ -179,25 +181,15 @@ export function LandingView({
               full text.
             </p>
 
-            {authError && (
-              <div
-                role="alert"
-                className="mt-5 max-w-md mx-auto p-3.5 rounded-xl bg-white dark:bg-[#131E2E] border border-[#B45309]/40 text-sm text-[#B45309] dark:text-[#FBBF24] shadow-xs"
-              >
-                {authError}
-              </div>
-            )}
-
             <div className="mt-7 flex flex-wrap items-center justify-center gap-4">
               <motion.button
                 whileHover={{ y: -1 }}
                 whileTap={{ scale: 0.99 }}
                 type="button"
-                onClick={onSignIn}
-                disabled={signingIn}
-                className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-[#93C5FD] hover:bg-[#7BB7FC] text-[#0F2942] text-sm font-semibold shadow-sm disabled:opacity-60 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+                onClick={onStartUpload}
+                className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-[#93C5FD] hover:bg-[#7BB7FC] text-[#0F2942] text-sm font-semibold shadow-sm transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
               >
-                <span>{signingIn ? 'Opening Google Sign-In…' : 'Upload a PDF & Start Reading'}</span>
+                <span>Upload a PDF & Start Reading</span>
                 <ArrowRight className="w-4 h-4" />
               </motion.button>
 
@@ -393,7 +385,7 @@ export function LandingView({
                       />
 
                       <p className="text-xs italic text-[#64748B] dark:text-[#94A3B8]">
-                        Every section summary auto-saves privately to your personal reading library.
+                        Every section summary auto-saves directly on your device—no account required.
                       </p>
                     </motion.div>
                   )}
@@ -444,8 +436,7 @@ export function LandingView({
                   <span>Interactive preview · click tabs on the left</span>
                   <button
                     type="button"
-                    onClick={onSignIn}
-                    disabled={signingIn}
+                    onClick={onOpenLibrary}
                     className="font-semibold text-[#157A56] dark:text-[#34D399] hover:underline underline-offset-4 whitespace-nowrap"
                   >
                     Start your session →
@@ -551,7 +542,7 @@ export function LandingView({
               {
                 num: '03.',
                 title: 'Compare Against the Full Text',
-                body: 'Receive an editorial comprehension conclusion, a four-axis radar chart, and a side-by-side passage diff saved permanently to your account.',
+                body: 'Receive an editorial comprehension conclusion, a four-axis radar chart, and a side-by-side passage diff saved automatically on this device.',
               },
             ].map((step, idx) => (
               <motion.div
@@ -591,11 +582,10 @@ export function LandingView({
             </div>
             <button
               type="button"
-              onClick={onSignIn}
-              disabled={signingIn}
+              onClick={onOpenLibrary}
               className="text-sm font-semibold text-[#157A56] dark:text-[#34D399] hover:underline underline-offset-8 whitespace-nowrap self-start md:self-auto"
             >
-              Sign in to open your library →
+              Open your library →
             </button>
           </div>
 
@@ -653,12 +643,16 @@ export function LandingView({
                 <div className="px-8 pb-8 pt-2">
                   <button
                     type="button"
-                    onClick={onSignIn}
-                    disabled={signingIn}
-                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#157A56] dark:text-[#34D399] hover:text-[#1D2D44] dark:hover:text-[#F1F5F9] transition-colors whitespace-nowrap"
+                    onClick={() => onStartSample(sample)}
+                    disabled={creatingSampleId !== null}
+                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#157A56] dark:text-[#34D399] hover:text-[#1D2D44] dark:hover:text-[#F1F5F9] disabled:opacity-50 transition-colors whitespace-nowrap"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>Sign in to study this essay</span>
+                    <span>
+                      {creatingSampleId === sample.id
+                        ? 'Opening essay…'
+                        : 'Study this essay now'}
+                    </span>
                   </button>
                 </div>
               </motion.article>
@@ -671,7 +665,7 @@ export function LandingView({
       <footer className="bg-[#111E32] dark:bg-[#09101C] border-t border-[#1E2E46] text-[#94A3B8]">
         <div className="max-w-[1160px] mx-auto px-6 lg:px-10 py-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs">
           <p className="font-semibold text-white">Folio — Reading Comprehension Studio</p>
-          <p>Set entirely in Lora · Light & Dark Reading Modes · Private per-reader archives</p>
+          <p>Set entirely in Lora · Light & Dark Reading Modes · Saved locally on this device</p>
         </div>
       </footer>
     </main>

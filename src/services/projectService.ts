@@ -1,20 +1,3 @@
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AnnotationKind,
   EvaluationResult,
@@ -29,6 +12,17 @@ import type {
 } from '../types';
 import { SCHEMA_LIMITS } from '../types';
 
+const LOCAL_OWNER_ID = 'local_device';
+const PROFILE_STORAGE_KEY = 'folio_local_profile_v1';
+const PROJECTS_STORAGE_KEY = 'folio_local_projects_v1';
+const WORKSPACE_KEY_PREFIX = 'folio_local_workspace_v1_';
+
+interface StoredWorkspace {
+  parts: ReadingPart[];
+  annotations: ReadingAnnotation[];
+  evaluations: SavedEvaluation[];
+}
+
 function clampString(val: string | null | undefined, max: number, fallback = ''): string {
   const cleaned = (val ?? '').trim();
   if (!cleaned) return fallback;
@@ -41,9 +35,35 @@ function makeSafeId(prefix: string): string {
 }
 
 function toDateOrNull(value: unknown): Date | null {
-  if (value instanceof Timestamp) return value.toDate();
-  if (value instanceof Date) return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
   return null;
+}
+
+function safeReadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeWriteJson(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'QuotaExceededError') {
+      throw new Error(
+        'Browser storage is full on this device. Try deleting an older reading project to free up space.'
+      );
+    }
+    throw new Error('Could not save data locally in your browser.');
+  }
 }
 
 export function getLocalDateKey(date = new Date()): string {
@@ -57,6 +77,20 @@ export function countWords(text: string): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
   return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+function defaultProfile(): UserStudyProfile {
+  return {
+    uid: LOCAL_OWNER_ID,
+    displayName: 'Reader',
+    email: '',
+    photoURL: '',
+    streakDays: 0,
+    longestStreak: 0,
+    lastStudyDate: '',
+    totalFocusMinutes: 0,
+    recentStudyDays: [],
+  };
 }
 
 function computeNextStreak(profile: UserStudyProfile, todayKey: string): {
@@ -95,88 +129,142 @@ function computeNextStreak(profile: UserStudyProfile, todayKey: string): {
   };
 }
 
-export async function syncUserProfile(user: User): Promise<UserStudyProfile> {
-  const path = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
-  try {
-    const snap = await getDoc(ref);
-    const displayName = clampString(
-      user.displayName || user.email?.split('@')[0],
-      SCHEMA_LIMITS.DISPLAY_NAME_MAX,
-      'Reader'
-    );
-    const email = clampString(user.email, SCHEMA_LIMITS.EMAIL_MAX, 'unknown@example.com');
-    const photoURL = clampString(user.photoURL, SCHEMA_LIMITS.PHOTO_URL_MAX, '');
+function hydrateProject(raw: Record<string, unknown>): ReadingProject {
+  return {
+    id: String(raw.id ?? ''),
+    ownerId: LOCAL_OWNER_ID,
+    title: String(raw.title ?? 'Untitled Article'),
+    author: String(raw.author ?? 'Unknown Author'),
+    topic: String(raw.topic ?? 'General Reading'),
+    sourceType: (raw.sourceType as ProjectSourceType) ?? 'pdf',
+    fileName: String(raw.fileName ?? ''),
+    overview: String(raw.overview ?? ''),
+    estimatedTotalMinutes: Number(raw.estimatedTotalMinutes ?? 5),
+    focusMinutes: Number(raw.focusMinutes ?? 0),
+    partCount: Number(raw.partCount ?? 0),
+    completedPartsCount: Number(raw.completedPartsCount ?? 0),
+    status: (raw.status as ReadingProject['status']) ?? 'reading',
+    overallScore: Number(raw.overallScore ?? -1),
+    comprehensionLevel: String(raw.comprehensionLevel ?? ''),
+    createdAt: toDateOrNull(raw.createdAt),
+    updatedAt: toDateOrNull(raw.updatedAt),
+  };
+}
 
-    if (!snap.exists()) {
-      const freshProfile: UserStudyProfile = {
-        uid: user.uid,
-        displayName,
-        email,
-        photoURL,
-        streakDays: 0,
-        longestStreak: 0,
-        lastStudyDate: '',
-        totalFocusMinutes: 0,
-        recentStudyDays: [],
-      };
-      await setDoc(ref, {
-        ...freshProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return freshProfile;
-    }
+function readStoredProjects(): ReadingProject[] {
+  const rawList = safeReadJson<Record<string, unknown>[]>(PROJECTS_STORAGE_KEY, []);
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((item) => item && typeof item === 'object' && typeof item.id === 'string')
+    .map(hydrateProject)
+    .sort((a, b) => (b.updatedAt?.getTime() ?? 0) - (a.updatedAt?.getTime() ?? 0));
+}
 
-    const data = snap.data();
-    const hasStreakSchema =
-      typeof data.streakDays === 'number' &&
-      typeof data.longestStreak === 'number' &&
-      typeof data.lastStudyDate === 'string' &&
-      typeof data.totalFocusMinutes === 'number' &&
-      Array.isArray(data.recentStudyDays);
+function writeStoredProjects(projects: ReadingProject[]): void {
+  safeWriteJson(PROJECTS_STORAGE_KEY, projects);
+}
 
-    const profile: UserStudyProfile = {
-      uid: user.uid,
-      displayName,
-      email,
-      photoURL,
-      streakDays: typeof data.streakDays === 'number' ? data.streakDays : 0,
-      longestStreak: typeof data.longestStreak === 'number' ? data.longestStreak : 0,
-      lastStudyDate: typeof data.lastStudyDate === 'string' ? data.lastStudyDate : '',
-      totalFocusMinutes: typeof data.totalFocusMinutes === 'number' ? data.totalFocusMinutes : 0,
-      recentStudyDays: Array.isArray(data.recentStudyDays)
-        ? data.recentStudyDays.slice(-SCHEMA_LIMITS.MAX_RECENT_DAYS)
-        : [],
-    };
-
-    if (!hasStreakSchema) {
-      await updateDoc(ref, {
-        displayName,
-        photoURL,
-        streakDays: profile.streakDays,
-        longestStreak: profile.longestStreak,
-        lastStudyDate: profile.lastStudyDate,
-        totalFocusMinutes: profile.totalFocusMinutes,
-        recentStudyDays: profile.recentStudyDays,
-        updatedAt: serverTimestamp(),
-      });
-    } else if (data.displayName !== displayName || data.photoURL !== photoURL) {
-      await updateDoc(ref, {
-        displayName,
-        photoURL,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    return profile;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+function readStoredWorkspace(projectId: string): StoredWorkspace {
+  const raw = safeReadJson<Record<string, unknown> | null>(
+    `${WORKSPACE_KEY_PREFIX}${projectId}`,
+    null
+  );
+  if (!raw) {
+    return { parts: [], annotations: [], evaluations: [] };
   }
+
+  const parts: ReadingPart[] = Array.isArray(raw.parts)
+    ? raw.parts
+        .map((p: Record<string, unknown>) => ({
+          id: String(p.id ?? ''),
+          projectId: String(p.projectId ?? projectId),
+          ownerId: LOCAL_OWNER_ID,
+          index: Number(p.index ?? 1),
+          title: String(p.title ?? ''),
+          subtitle: String(p.subtitle ?? ''),
+          content: String(p.content ?? ''),
+          focusPrompt: String(p.focusPrompt ?? ''),
+          readingMinutes: Number(p.readingMinutes ?? 3),
+          summary: String(p.summary ?? ''),
+          wordCount: Number(p.wordCount ?? 0),
+          createdAt: toDateOrNull(p.createdAt),
+          updatedAt: toDateOrNull(p.updatedAt),
+        }))
+        .sort((a, b) => a.index - b.index)
+    : [];
+
+  const annotations: ReadingAnnotation[] = Array.isArray(raw.annotations)
+    ? raw.annotations
+        .map((a: Record<string, unknown>) => ({
+          id: String(a.id ?? ''),
+          projectId: String(a.projectId ?? projectId),
+          partId: String(a.partId ?? ''),
+          partIndex: Number(a.partIndex ?? 1),
+          ownerId: LOCAL_OWNER_ID,
+          kind: (a.kind as AnnotationKind) ?? 'highlight',
+          quote: String(a.quote ?? ''),
+          note: String(a.note ?? ''),
+          tint: (a.tint as HighlightTint) ?? 'gold',
+          createdAt: toDateOrNull(a.createdAt),
+        }))
+        .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0))
+    : [];
+
+  const evaluations: SavedEvaluation[] = Array.isArray(raw.evaluations)
+    ? raw.evaluations
+        .map((e: Record<string, unknown>) => ({
+          id: String(e.id ?? ''),
+          projectId: String(e.projectId ?? projectId),
+          ownerId: LOCAL_OWNER_ID,
+          overallScore: Number(e.overallScore ?? 0),
+          comprehensionLevel: e.comprehensionLevel as SavedEvaluation['comprehensionLevel'],
+          headlineVerdict: String(e.headlineVerdict ?? ''),
+          overallConclusion: String(e.overallConclusion ?? ''),
+          dimensions: e.dimensions as SavedEvaluation['dimensions'],
+          strengths: Array.isArray(e.strengths) ? (e.strengths as string[]) : [],
+          missedConcepts: Array.isArray(e.missedConcepts)
+            ? (e.missedConcepts as SavedEvaluation['missedConcepts'])
+            : [],
+          misconceptions: Array.isArray(e.misconceptions)
+            ? (e.misconceptions as SavedEvaluation['misconceptions'])
+            : [],
+          partComparisons: Array.isArray(e.partComparisons)
+            ? (e.partComparisons as SavedEvaluation['partComparisons'])
+            : [],
+          recommendations: Array.isArray(e.recommendations) ? (e.recommendations as string[]) : [],
+          createdAt: toDateOrNull(e.createdAt),
+        }))
+        .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0))
+    : [];
+
+  return { parts, annotations, evaluations };
+}
+
+function writeStoredWorkspace(projectId: string, workspace: StoredWorkspace): void {
+  safeWriteJson(`${WORKSPACE_KEY_PREFIX}${projectId}`, workspace);
+}
+
+export function loadLocalProfile(): UserStudyProfile {
+  const stored = safeReadJson<Partial<UserStudyProfile> | null>(PROFILE_STORAGE_KEY, null);
+  const base = defaultProfile();
+  if (!stored) {
+    safeWriteJson(PROFILE_STORAGE_KEY, base);
+    return base;
+  }
+
+  return {
+    ...base,
+    streakDays: typeof stored.streakDays === 'number' ? stored.streakDays : 0,
+    longestStreak: typeof stored.longestStreak === 'number' ? stored.longestStreak : 0,
+    lastStudyDate: typeof stored.lastStudyDate === 'string' ? stored.lastStudyDate : '',
+    totalFocusMinutes: typeof stored.totalFocusMinutes === 'number' ? stored.totalFocusMinutes : 0,
+    recentStudyDays: Array.isArray(stored.recentStudyDays)
+      ? stored.recentStudyDays.slice(-SCHEMA_LIMITS.MAX_RECENT_DAYS)
+      : [],
+  };
 }
 
 export async function recordStudyActivity(params: {
-  uid: string;
   currentProfile: UserStudyProfile;
   projectId?: string;
   currentProjectFocusMinutes?: number;
@@ -184,7 +272,6 @@ export async function recordStudyActivity(params: {
   minutesToAdd: number;
 }): Promise<{ nextProfile: UserStudyProfile; nextProjectFocusMinutes?: number }> {
   const {
-    uid,
     currentProfile,
     projectId,
     currentProjectFocusMinutes = 0,
@@ -203,315 +290,125 @@ export async function recordStudyActivity(params: {
   const streakUpdate = computeNextStreak(currentProfile, todayKey);
   const nextTotalFocus = Math.min(1000000, (currentProfile.totalFocusMinutes || 0) + safeMinutes);
 
-  const userPath = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      streakDays: streakUpdate.streakDays,
-      longestStreak: streakUpdate.longestStreak,
-      lastStudyDate: streakUpdate.lastStudyDate,
-      totalFocusMinutes: nextTotalFocus,
-      recentStudyDays: streakUpdate.recentStudyDays,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, userPath);
-  }
+  const nextProfile: UserStudyProfile = {
+    ...currentProfile,
+    streakDays: streakUpdate.streakDays,
+    longestStreak: streakUpdate.longestStreak,
+    lastStudyDate: streakUpdate.lastStudyDate,
+    totalFocusMinutes: nextTotalFocus,
+    recentStudyDays: streakUpdate.recentStudyDays,
+  };
+  safeWriteJson(PROFILE_STORAGE_KEY, nextProfile);
 
   let nextProjectFocusMinutes = currentProjectFocusMinutes;
   if (projectId && safeMinutes > 0 && !projectArchived) {
     nextProjectFocusMinutes = Math.min(100000, currentProjectFocusMinutes + safeMinutes);
-    const projectPath = `projects/${projectId}`;
-    try {
-      await updateDoc(doc(db, 'projects', projectId), {
-        focusMinutes: nextProjectFocusMinutes,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, projectPath);
-    }
+    const projects = readStoredProjects();
+    const updated = projects.map((p) =>
+      p.id === projectId
+        ? { ...p, focusMinutes: nextProjectFocusMinutes, updatedAt: new Date() }
+        : p
+    );
+    writeStoredProjects(updated);
   }
 
   return {
-    nextProfile: {
-      ...currentProfile,
-      streakDays: streakUpdate.streakDays,
-      longestStreak: streakUpdate.longestStreak,
-      lastStudyDate: streakUpdate.lastStudyDate,
-      totalFocusMinutes: nextTotalFocus,
-      recentStudyDays: streakUpdate.recentStudyDays,
-    },
+    nextProfile,
     nextProjectFocusMinutes,
   };
 }
 
-export async function listUserProjects(uid: string): Promise<ReadingProject[]> {
-  const path = 'projects';
-  try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
-    const snapshot = await getDocs(q);
-    const projects: ReadingProject[] = snapshot.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        ownerId: String(data.ownerId ?? uid),
-        title: String(data.title ?? 'Untitled Article'),
-        author: String(data.author ?? 'Unknown Author'),
-        topic: String(data.topic ?? 'General Reading'),
-        sourceType: (data.sourceType as ProjectSourceType) ?? 'pdf',
-        fileName: String(data.fileName ?? ''),
-        overview: String(data.overview ?? ''),
-        estimatedTotalMinutes: Number(data.estimatedTotalMinutes ?? 5),
-        focusMinutes: Number(data.focusMinutes ?? 0),
-        partCount: Number(data.partCount ?? 0),
-        completedPartsCount: Number(data.completedPartsCount ?? 0),
-        status: (data.status as ReadingProject['status']) ?? 'reading',
-        overallScore: Number(data.overallScore ?? -1),
-        comprehensionLevel: String(data.comprehensionLevel ?? ''),
-        createdAt: toDateOrNull(data.createdAt),
-        updatedAt: toDateOrNull(data.updatedAt),
-      };
-    });
-
-    projects.sort((a, b) => {
-      const tA = a.updatedAt?.getTime() ?? 0;
-      const tB = b.updatedAt?.getTime() ?? 0;
-      return tB - tA;
-    });
-    return projects;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+export async function listUserProjects(): Promise<ReadingProject[]> {
+  return readStoredProjects();
 }
 
 export async function createReadingProject(params: {
-  uid: string;
   article: SegmentedArticleResponse;
   sourceType: ProjectSourceType;
   fileName: string;
 }): Promise<{ project: ReadingProject; parts: ReadingPart[] }> {
-  const { uid, article, sourceType, fileName } = params;
+  const { article, sourceType, fileName } = params;
   const projectId = makeSafeId('proj');
-  const projectPath = `projects/${projectId}`;
-
+  const now = new Date();
   const safeParts = article.parts.slice(0, SCHEMA_LIMITS.MAX_PARTS);
-  const projectPayload = {
-    ownerId: uid,
+
+  const project: ReadingProject = {
+    id: projectId,
+    ownerId: LOCAL_OWNER_ID,
     title: clampString(article.title, SCHEMA_LIMITS.TITLE_MAX, 'Untitled Article'),
     author: clampString(article.author, SCHEMA_LIMITS.AUTHOR_MAX, 'Unknown Author'),
     topic: clampString(article.topic, SCHEMA_LIMITS.TOPIC_MAX, 'General Reading'),
     sourceType,
     fileName: clampString(fileName, SCHEMA_LIMITS.FILE_NAME_MAX, 'article.pdf'),
     overview: clampString(article.overview, SCHEMA_LIMITS.OVERVIEW_MAX, ''),
-    estimatedTotalMinutes: Math.max(1, Math.min(600, Math.round(article.estimatedTotalMinutes || 5))),
+    estimatedTotalMinutes: Math.max(
+      1,
+      Math.min(600, Math.round(article.estimatedTotalMinutes || 5))
+    ),
     focusMinutes: 0,
     partCount: safeParts.length,
     completedPartsCount: 0,
-    status: 'reading' as const,
+    status: 'reading',
     overallScore: -1,
     comprehensionLevel: '',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: now,
+    updatedAt: now,
   };
 
-  try {
-    await setDoc(doc(db, 'projects', projectId), projectPayload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, projectPath);
-  }
+  const createdParts: ReadingPart[] = safeParts.map((p, idx) => ({
+    id: `part_${String(idx + 1).padStart(2, '0')}`,
+    projectId,
+    ownerId: LOCAL_OWNER_ID,
+    index: idx + 1,
+    title: clampString(p.title, SCHEMA_LIMITS.TITLE_MAX, `Part ${idx + 1}`),
+    subtitle: clampString(p.subtitle, SCHEMA_LIMITS.SUBTITLE_MAX, ''),
+    content: clampString(p.content, SCHEMA_LIMITS.PART_CONTENT_MAX, ' '),
+    focusPrompt: clampString(
+      p.focusPrompt,
+      SCHEMA_LIMITS.FOCUS_PROMPT_MAX,
+      'Summarize the central argument of this section in your own words.'
+    ),
+    readingMinutes: Math.max(1, Math.min(120, Math.round(p.readingMinutes || 3))),
+    summary: '',
+    wordCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  }));
 
-  const partsPath = `projects/${projectId}/parts`;
-  const createdParts: ReadingPart[] = [];
-  try {
-    const batch = writeBatch(db);
-    safeParts.forEach((p, idx) => {
-      const partId = `part_${String(idx + 1).padStart(2, '0')}`;
-      const partRef = doc(db, 'projects', projectId, 'parts', partId);
-      const partData = {
-        projectId,
-        ownerId: uid,
-        index: idx + 1,
-        title: clampString(p.title, SCHEMA_LIMITS.TITLE_MAX, `Part ${idx + 1}`),
-        subtitle: clampString(p.subtitle, SCHEMA_LIMITS.SUBTITLE_MAX, ''),
-        content: clampString(p.content, SCHEMA_LIMITS.PART_CONTENT_MAX, ' '),
-        focusPrompt: clampString(
-          p.focusPrompt,
-          SCHEMA_LIMITS.FOCUS_PROMPT_MAX,
-          'Summarize the central argument of this section in your own words.'
-        ),
-        readingMinutes: Math.max(1, Math.min(120, Math.round(p.readingMinutes || 3))),
-        summary: '',
-        wordCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      batch.set(partRef, partData);
-      createdParts.push({
-        id: partId,
-        ...partData,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      });
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, partsPath);
-  }
-
-  const now = new Date();
-  return {
-    project: {
-      id: projectId,
-      ...projectPayload,
-      createdAt: now,
-      updatedAt: now,
-    },
+  writeStoredWorkspace(projectId, {
     parts: createdParts,
-  };
+    annotations: [],
+    evaluations: [],
+  });
+
+  const existing = readStoredProjects();
+  writeStoredProjects([project, ...existing]);
+
+  return { project, parts: createdParts };
 }
 
-export async function loadProjectWorkspace(
-  uid: string,
-  projectId: string
-): Promise<{
+export async function loadProjectWorkspace(projectId: string): Promise<{
   project: ReadingProject;
   parts: ReadingPart[];
   annotations: ReadingAnnotation[];
   evaluations: SavedEvaluation[];
 }> {
-  const projectPath = `projects/${projectId}`;
-  let project: ReadingProject;
-
-  try {
-    const snap = await getDoc(doc(db, 'projects', projectId));
-    if (!snap.exists()) {
-      throw new Error('Reading project not found.');
-    }
-    const data = snap.data();
-    project = {
-      id: snap.id,
-      ownerId: String(data.ownerId ?? uid),
-      title: String(data.title ?? 'Untitled Article'),
-      author: String(data.author ?? 'Unknown Author'),
-      topic: String(data.topic ?? 'General Reading'),
-      sourceType: (data.sourceType as ProjectSourceType) ?? 'pdf',
-      fileName: String(data.fileName ?? ''),
-      overview: String(data.overview ?? ''),
-      estimatedTotalMinutes: Number(data.estimatedTotalMinutes ?? 5),
-      focusMinutes: Number(data.focusMinutes ?? 0),
-      partCount: Number(data.partCount ?? 0),
-      completedPartsCount: Number(data.completedPartsCount ?? 0),
-      status: (data.status as ReadingProject['status']) ?? 'reading',
-      overallScore: Number(data.overallScore ?? -1),
-      comprehensionLevel: String(data.comprehensionLevel ?? ''),
-      createdAt: toDateOrNull(data.createdAt),
-      updatedAt: toDateOrNull(data.updatedAt),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, projectPath);
+  const projects = readStoredProjects();
+  const project = projects.find((p) => p.id === projectId);
+  if (!project) {
+    throw new Error('Reading project not found on this device.');
   }
 
-  const partsPath = `projects/${projectId}/parts`;
-  let parts: ReadingPart[] = [];
-  try {
-    const q = query(
-      collection(db, 'projects', projectId, 'parts'),
-      where('ownerId', '==', uid),
-      limit(25)
-    );
-    const snap = await getDocs(q);
-    parts = snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          projectId: String(data.projectId ?? projectId),
-          ownerId: String(data.ownerId ?? uid),
-          index: Number(data.index ?? 1),
-          title: String(data.title ?? ''),
-          subtitle: String(data.subtitle ?? ''),
-          content: String(data.content ?? ''),
-          focusPrompt: String(data.focusPrompt ?? ''),
-          readingMinutes: Number(data.readingMinutes ?? 3),
-          summary: String(data.summary ?? ''),
-          wordCount: Number(data.wordCount ?? 0),
-          createdAt: toDateOrNull(data.createdAt),
-          updatedAt: toDateOrNull(data.updatedAt),
-        };
-      })
-      .sort((a, b) => a.index - b.index);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, partsPath);
-  }
-
-  const annotationsPath = `projects/${projectId}/annotations`;
-  let annotations: ReadingAnnotation[] = [];
-  try {
-    const q = query(
-      collection(db, 'projects', projectId, 'annotations'),
-      where('ownerId', '==', uid),
-      limit(100)
-    );
-    const snap = await getDocs(q);
-    annotations = snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          projectId: String(data.projectId ?? projectId),
-          partId: String(data.partId ?? ''),
-          partIndex: Number(data.partIndex ?? 1),
-          ownerId: String(data.ownerId ?? uid),
-          kind: (data.kind as AnnotationKind) ?? 'highlight',
-          quote: String(data.quote ?? ''),
-          note: String(data.note ?? ''),
-          tint: (data.tint as HighlightTint) ?? 'gold',
-          createdAt: toDateOrNull(data.createdAt),
-        };
-      })
-      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, annotationsPath);
-  }
-
-  const evalsPath = `projects/${projectId}/evaluations`;
-  let evaluations: SavedEvaluation[] = [];
-  try {
-    const q = query(
-      collection(db, 'projects', projectId, 'evaluations'),
-      where('ownerId', '==', uid),
-      limit(15)
-    );
-    const snap = await getDocs(q);
-    evaluations = snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          projectId: String(data.projectId ?? projectId),
-          ownerId: String(data.ownerId ?? uid),
-          overallScore: Number(data.overallScore ?? 0),
-          comprehensionLevel: data.comprehensionLevel,
-          headlineVerdict: String(data.headlineVerdict ?? ''),
-          overallConclusion: String(data.overallConclusion ?? ''),
-          dimensions: data.dimensions,
-          strengths: Array.isArray(data.strengths) ? data.strengths : [],
-          missedConcepts: Array.isArray(data.missedConcepts) ? data.missedConcepts : [],
-          misconceptions: Array.isArray(data.misconceptions) ? data.misconceptions : [],
-          partComparisons: Array.isArray(data.partComparisons) ? data.partComparisons : [],
-          recommendations: Array.isArray(data.recommendations) ? data.recommendations : [],
-          createdAt: toDateOrNull(data.createdAt),
-        } as SavedEvaluation;
-      })
-      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, evalsPath);
-  }
-
-  return { project, parts, annotations, evaluations };
+  const workspace = readStoredWorkspace(projectId);
+  return {
+    project,
+    parts: workspace.parts,
+    annotations: workspace.annotations,
+    evaluations: workspace.evaluations,
+  };
 }
 
 export async function createAnnotation(params: {
-  uid: string;
   projectId: string;
   partId: string;
   partIndex: number;
@@ -520,9 +417,8 @@ export async function createAnnotation(params: {
   note: string;
   tint: HighlightTint;
 }): Promise<ReadingAnnotation> {
-  const { uid, projectId, partId, partIndex, kind, quote, note, tint } = params;
+  const { projectId, partId, partIndex, kind, quote, note, tint } = params;
   const annotationId = makeSafeId('ann');
-  const annPath = `projects/${projectId}/annotations/${annotationId}`;
 
   const cleanQuote = clampString(quote, SCHEMA_LIMITS.QUOTE_MAX, 'Excerpt');
   const cleanNote =
@@ -530,38 +426,34 @@ export async function createAnnotation(params: {
       ? note.trim().slice(0, SCHEMA_LIMITS.ANNOTATION_NOTE_MAX)
       : note.trim();
 
-  const payload = {
+  const created: ReadingAnnotation = {
+    id: annotationId,
     projectId,
     partId,
     partIndex: Math.max(1, Math.min(SCHEMA_LIMITS.MAX_PARTS, Math.round(partIndex))),
-    ownerId: uid,
+    ownerId: LOCAL_OWNER_ID,
     kind,
     quote: cleanQuote,
     note: cleanNote,
     tint,
-    createdAt: serverTimestamp(),
-  };
-
-  try {
-    await setDoc(doc(db, 'projects', projectId, 'annotations', annotationId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, annPath);
-  }
-
-  return {
-    id: annotationId,
-    ...payload,
     createdAt: new Date(),
   };
+
+  const workspace = readStoredWorkspace(projectId);
+  writeStoredWorkspace(projectId, {
+    ...workspace,
+    annotations: [created, ...workspace.annotations],
+  });
+
+  return created;
 }
 
 export async function deleteAnnotation(projectId: string, annotationId: string): Promise<void> {
-  const annPath = `projects/${projectId}/annotations/${annotationId}`;
-  try {
-    await deleteDoc(doc(db, 'projects', projectId, 'annotations', annotationId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, annPath);
-  }
+  const workspace = readStoredWorkspace(projectId);
+  writeStoredWorkspace(projectId, {
+    ...workspace,
+    annotations: workspace.annotations.filter((a) => a.id !== annotationId),
+  });
 }
 
 export async function savePartSummary(params: {
@@ -571,64 +463,50 @@ export async function savePartSummary(params: {
   newCompletedPartsCount: number;
   previousCompletedPartsCount: number;
 }): Promise<{ wordCount: number }> {
-  const {
-    projectId,
-    partId,
-    summary,
-    newCompletedPartsCount,
-    previousCompletedPartsCount,
-  } = params;
+  const { projectId, partId, summary, newCompletedPartsCount } = params;
 
   const cleanSummary =
     summary.length > SCHEMA_LIMITS.SUMMARY_MAX
       ? summary.slice(0, SCHEMA_LIMITS.SUMMARY_MAX)
       : summary;
   const wordCount = Math.min(3000, countWords(cleanSummary));
-  const partPath = `projects/${projectId}/parts/${partId}`;
+  const now = new Date();
 
-  try {
-    await updateDoc(doc(db, 'projects', projectId, 'parts', partId), {
-      summary: cleanSummary,
-      wordCount,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, partPath);
-  }
+  const workspace = readStoredWorkspace(projectId);
+  const updatedParts = workspace.parts.map((p) =>
+    p.id === partId ? { ...p, summary: cleanSummary, wordCount, updatedAt: now } : p
+  );
+  writeStoredWorkspace(projectId, { ...workspace, parts: updatedParts });
 
-  if (newCompletedPartsCount !== previousCompletedPartsCount) {
-    const projectPath = `projects/${projectId}`;
-    try {
-      await updateDoc(doc(db, 'projects', projectId), {
-        completedPartsCount: newCompletedPartsCount,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, projectPath);
-    }
-  }
+  const projects = readStoredProjects();
+  const updatedProjects = projects.map((p) =>
+    p.id === projectId
+      ? { ...p, completedPartsCount: newCompletedPartsCount, updatedAt: now }
+      : p
+  );
+  writeStoredProjects(updatedProjects);
 
   return { wordCount };
 }
 
 export async function saveProjectEvaluation(params: {
-  uid: string;
   projectId: string;
   evaluation: EvaluationResult;
 }): Promise<SavedEvaluation> {
-  const { uid, projectId, evaluation } = params;
+  const { projectId, evaluation } = params;
   const evalId = makeSafeId('eval');
-  const evalPath = `projects/${projectId}/evaluations/${evalId}`;
+  const now = new Date();
 
-  const payload = {
+  const saved: SavedEvaluation = {
+    id: evalId,
     projectId,
-    ownerId: uid,
+    ownerId: LOCAL_OWNER_ID,
     overallScore: Math.max(0, Math.min(100, Math.round(evaluation.overallScore))),
     comprehensionLevel: clampString(
       evaluation.comprehensionLevel,
       SCHEMA_LIMITS.LEVEL_MAX,
       'Developing Grasp'
-    ),
+    ) as SavedEvaluation['comprehensionLevel'],
     headlineVerdict: clampString(evaluation.headlineVerdict, SCHEMA_LIMITS.VERDICT_MAX, ''),
     overallConclusion: clampString(
       evaluation.overallConclusion,
@@ -641,85 +519,47 @@ export async function saveProjectEvaluation(params: {
     misconceptions: evaluation.misconceptions.slice(0, SCHEMA_LIMITS.MAX_MISCONCEPTIONS),
     partComparisons: evaluation.partComparisons.slice(0, SCHEMA_LIMITS.MAX_PARTS),
     recommendations: evaluation.recommendations.slice(0, SCHEMA_LIMITS.MAX_RECOMMENDATIONS),
-    createdAt: serverTimestamp(),
+    createdAt: now,
   };
 
-  try {
-    await setDoc(doc(db, 'projects', projectId, 'evaluations', evalId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, evalPath);
-  }
+  const workspace = readStoredWorkspace(projectId);
+  writeStoredWorkspace(projectId, {
+    ...workspace,
+    evaluations: [saved, ...workspace.evaluations],
+  });
 
-  const projectPath = `projects/${projectId}`;
-  try {
-    await updateDoc(doc(db, 'projects', projectId), {
-      status: 'evaluated',
-      overallScore: payload.overallScore,
-      comprehensionLevel: payload.comprehensionLevel,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, projectPath);
-  }
+  const projects = readStoredProjects();
+  const updatedProjects = projects.map((p) =>
+    p.id === projectId
+      ? {
+          ...p,
+          status: 'evaluated' as const,
+          overallScore: saved.overallScore,
+          comprehensionLevel: saved.comprehensionLevel,
+          updatedAt: now,
+        }
+      : p
+  );
+  writeStoredProjects(updatedProjects);
 
-  return {
-    ...evaluation,
-    id: evalId,
-    projectId,
-    ownerId: uid,
-    createdAt: new Date(),
-  };
+  return saved;
 }
 
 export async function archiveReadingProject(projectId: string): Promise<void> {
-  const projectPath = `projects/${projectId}`;
-  try {
-    await updateDoc(doc(db, 'projects', projectId), {
-      status: 'archived',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, projectPath);
-  }
+  const now = new Date();
+  const projects = readStoredProjects();
+  const updatedProjects = projects.map((p) =>
+    p.id === projectId ? { ...p, status: 'archived' as const, updatedAt: now } : p
+  );
+  writeStoredProjects(updatedProjects);
 }
 
-export async function deleteReadingProject(uid: string, projectId: string): Promise<void> {
-  const subPath = `projects/${projectId}/(parts|annotations|evaluations)`;
-  const projectPath = `projects/${projectId}`;
-
+export async function deleteReadingProject(projectId: string): Promise<void> {
   try {
-    const [partsSnap, annsSnap, evalsSnap] = await Promise.all([
-      getDocs(
-        query(collection(db, 'projects', projectId, 'parts'), where('ownerId', '==', uid), limit(25))
-      ),
-      getDocs(
-        query(
-          collection(db, 'projects', projectId, 'annotations'),
-          where('ownerId', '==', uid),
-          limit(100)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'projects', projectId, 'evaluations'),
-          where('ownerId', '==', uid),
-          limit(25)
-        )
-      ),
-    ]);
-
-    const batch = writeBatch(db);
-    partsSnap.docs.forEach((d) => batch.delete(d.ref));
-    annsSnap.docs.forEach((d) => batch.delete(d.ref));
-    evalsSnap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, subPath);
+    localStorage.removeItem(`${WORKSPACE_KEY_PREFIX}${projectId}`);
+  } catch {
+    // ignore storage removal errors
   }
-
-  try {
-    await deleteDoc(doc(db, 'projects', projectId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, projectPath);
-  }
+  const projects = readStoredProjects();
+  writeStoredProjects(projects.filter((p) => p.id !== projectId));
 }

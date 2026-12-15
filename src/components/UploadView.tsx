@@ -148,7 +148,7 @@ export function UploadView({ onBack, onArticleReady }: UploadViewProps) {
           </h1>
           <p className="text-base text-[#52657D] dark:text-[#94A3B8] leading-relaxed max-w-2xl">
             Upload a PDF essay, journal article, or report. Folio extracts the full readable prose,
-            partitions it into sequential parts, and saves the project privately to your account.
+            partitions it into sequential parts, and saves the project automatically on this device.
           </p>
         </div>
 

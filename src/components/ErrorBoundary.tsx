@@ -16,18 +16,7 @@ export class ErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     const raw = error instanceof Error ? error.message : 'An unexpected error occurred.';
-    let friendly = raw;
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.error === 'string') {
-        friendly = parsed.error.includes('permission')
-          ? 'Your session does not have permission for this action. Please sign in again or reload.'
-          : parsed.error;
-      }
-    } catch {
-      // plain string error
-    }
-    return { hasError: true, message: friendly };
+    return { hasError: true, message: raw };
   }
 
   componentDidCatch(error: unknown) {

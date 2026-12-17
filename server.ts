@@ -4,12 +4,14 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { extractText, getDocumentProxy, getMeta } from 'unpdf';
 import type {
   EvaluationResult,
   ReadingGranularity,
   SegmentedArticleResponse,
 } from './src/types.ts';
 import { SCHEMA_LIMITS } from './src/types.ts';
+import { segmentArticleLocally } from './src/utils/articleSegmenter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,27 +53,97 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
   return Math.max(min, Math.min(max, num));
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+function extractJsonObject<T>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    const firstBrace = candidate.indexOf('{');
+    const lastBrace = candidate.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const sliced = candidate.slice(firstBrace, lastBrace + 1);
+      return JSON.parse(sliced) as T;
+    }
+    throw new Error('The AI response was not valid JSON. Please try again.');
+  }
+}
+
+let hydrogenCooldownUntil = 0;
+
+function isFallbackableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('service_unavailable') ||
+    msg.includes('Rate limit exceeded') ||
+    msg.toLowerCase().includes('timeout') ||
+    msg.toLowerCase().includes('timed out') ||
+    name.toLowerCase().includes('timeout') ||
+    name === 'AbortError'
+  );
+}
+
+async function runGeminiInteraction(params: {
+  input:
+    | string
+    | Array<
+        | { type: 'document'; mime_type: 'application/pdf'; data: string }
+        | { type: 'text'; text: string }
+      >;
+  systemInstruction: string;
+}): Promise<string> {
+  // Primary model: gemini-4-hydrogen (fast fail on 429/503/timeout so requests never hang)
+  if (Date.now() >= hydrogenCooldownUntil) {
     try {
-      return await fn();
+      const primary = await ai.interactions.create(
+        {
+          model: 'gemini-4-hydrogen',
+          input: params.input,
+          system_instruction: params.systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        },
+        { maxRetries: 0, timeout: 15_000 }
+      );
+      const out = primary.output_text?.trim();
+      if (out) return out;
     } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient =
-        msg.includes('503') ||
-        msg.includes('500') ||
-        msg.includes('429') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('DEADLINE_EXCEEDED');
-      if (!isTransient || attempt === maxAttempts) {
+      if (!isFallbackableError(err)) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900 * attempt));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('429') || msg.includes('Rate limit') || msg.includes('RESOURCE_EXHAUSTED')) {
+        hydrogenCooldownUntil = Date.now() + 5 * 60 * 1000;
+      }
+      console.warn('gemini-4-hydrogen unavailable/rate-limited; falling back to gemini-3.5-flash-lite.');
     }
   }
-  throw lastError;
+
+  // Fallback model: gemini-3.5-flash-lite (separate free-tier quota, fast)
+  const fallback = await ai.interactions.create(
+    {
+      model: 'gemini-3.5-flash-lite',
+      input: params.input,
+      system_instruction: params.systemInstruction,
+      store: false,
+    },
+    { maxRetries: 1, timeout: 40_000 }
+  );
+
+  const fallbackOut = fallback.output_text?.trim();
+  if (!fallbackOut) {
+    throw new Error('The AI model returned an empty response. Please try again.');
+  }
+  return fallbackOut;
 }
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
@@ -83,11 +155,11 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
         'Gemini API authentication failed. Please check that GEMINI_API_KEY is configured in Settings > Secrets.',
     };
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429') || raw.includes('Rate limit')) {
     return {
       status: 429,
       message:
-        'The AI service is currently rate-limited. Please wait a moment and try again.',
+        'The AI service reached its current rate limit. Please wait a moment and try again, or select a paid API key in Settings > Secrets.',
     };
   }
   return {
@@ -108,229 +180,64 @@ function getGranularityInstruction(granularity: ReadingGranularity): string {
   }
 }
 
-const SEGMENTATION_SCHEMA = {
-  type: 'object',
-  properties: {
-    title: {
-      type: 'string',
-      description: 'The clean, accurate title of the article.',
-    },
-    author: {
-      type: 'string',
-      description: 'Author name(s) if present in the article, otherwise "Unknown Author".',
-    },
-    topic: {
-      type: 'string',
-      description: 'Concise subject discipline (e.g., Philosophy, Cognitive Science, Economics, Architecture).',
-    },
-    overview: {
-      type: 'string',
-      description: 'A brief 2-sentence editorial deck introducing the article without spoiling its full conclusion.',
-    },
-    estimatedTotalMinutes: {
-      type: 'integer',
-      description: 'Total estimated careful reading time in minutes.',
-    },
-    parts: {
-      type: 'array',
-      description: 'Sequential reading parts covering the full article faithfully without omitting sections.',
-      items: {
-        type: 'object',
-        properties: {
-          index: { type: 'integer', description: '1-based sequential part number.' },
-          title: { type: 'string', description: 'Short editorial heading for this part.' },
-          subtitle: { type: 'string', description: 'One concise line framing what this section examines.' },
-          content: {
-            type: 'string',
-            description:
-              'The full, clean prose of this part extracted faithfully from the source article, formatted into readable paragraphs separated by double newlines (\\n\\n). Strip running page headers, page numbers, and broken PDF line-wrap hyphens.',
-          },
-          focusPrompt: {
-            type: 'string',
-            description:
-              'One thoughtful comprehension question to guide the reader as they write their summary of this part.',
-          },
-          readingMinutes: {
-            type: 'integer',
-            description: 'Estimated reading time in minutes for this part (at least 1).',
-          },
-        },
-        required: ['index', 'title', 'subtitle', 'content', 'focusPrompt', 'readingMinutes'],
-      },
-    },
-  },
-  required: ['title', 'author', 'topic', 'overview', 'estimatedTotalMinutes', 'parts'],
-};
+const SEGMENTATION_JSON_CONTRACT = `{
+  "title": "Clean, accurate title of the article",
+  "author": "Author name(s) if present, otherwise \\"Unknown Author\\"",
+  "topic": "Concise subject discipline (e.g., Philosophy, Cognitive Science, Economics)",
+  "overview": "A brief 2-sentence editorial deck introducing the article without spoiling its full conclusion.",
+  "estimatedTotalMinutes": 8,
+  "parts": [
+    {
+      "index": 1,
+      "title": "Short editorial heading for this part",
+      "subtitle": "One concise line framing what this section examines",
+      "content": "Full, clean prose of this part extracted faithfully from the source, separated into paragraphs with \\\\n\\\\n. Do NOT summarize or omit prose.",
+      "focusPrompt": "One thoughtful comprehension question to guide the reader as they write their summary of this part.",
+      "readingMinutes": 2
+    }
+  ]
+}`;
 
-const EVALUATION_SCHEMA = {
-  type: 'object',
-  properties: {
-    overallScore: {
-      type: 'integer',
-      description: 'Overall comprehension score from 0 to 100 based on accuracy, depth, and coverage.',
-    },
-    comprehensionLevel: {
-      type: 'string',
-      enum: ['Deep Synthesis', 'Strong Understanding', 'Developing Grasp', 'Surface Reading'],
-      description: 'Qualitative comprehension tier matching the score and depth.',
-    },
-    headlineVerdict: {
-      type: 'string',
-      description: 'One crisp editorial sentence summarizing the reader’s grasp of the article.',
-    },
-    overallConclusion: {
-      type: 'string',
-      description:
-        'A rich, honest 2 to 3 paragraph editorial conclusion (separated by \\n\\n) directly addressing the reader ("You...") explaining how well they understood the full article, how their part-by-part summaries connected into the author’s overarching argument, and what key nuances they grasped or overlooked.',
-    },
-    dimensions: {
-      type: 'object',
-      properties: {
-        thesisAccuracy: {
-          type: 'object',
-          properties: {
-            score: { type: 'integer' },
-            note: { type: 'string' },
-          },
-          required: ['score', 'note'],
-        },
-        detailRetention: {
-          type: 'object',
-          properties: {
-            score: { type: 'integer' },
-            note: { type: 'string' },
-          },
-          required: ['score', 'note'],
-        },
-        ownWordsSynthesis: {
-          type: 'object',
-          properties: {
-            score: { type: 'integer' },
-            note: { type: 'string' },
-          },
-          required: ['score', 'note'],
-        },
-        logicalContinuity: {
-          type: 'object',
-          properties: {
-            score: { type: 'integer' },
-            note: { type: 'string' },
-          },
-          required: ['score', 'note'],
-        },
-      },
-      required: ['thesisAccuracy', 'detailRetention', 'ownWordsSynthesis', 'logicalContinuity'],
-    },
-    strengths: {
-      type: 'array',
-      items: { type: 'string' },
-      description: '3 to 5 specific ideas or arguments from the article the reader captured accurately.',
-    },
-    missedConcepts: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          partIndex: { type: 'integer' },
-          concept: { type: 'string' },
-          whyItMatters: { type: 'string' },
-        },
-        required: ['partIndex', 'concept', 'whyItMatters'],
-      },
-      description: 'Important points or evidence in the full article omitted from the user summaries.',
-    },
-    misconceptions: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          partIndex: { type: 'integer' },
-          userClaim: { type: 'string' },
-          articleReality: { type: 'string' },
-        },
-        required: ['partIndex', 'userClaim', 'articleReality'],
-      },
-      description: 'Any factual inaccuracies or misreadings in the user summaries (empty array if none).',
-    },
-    partComparisons: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          partIndex: { type: 'integer' },
-          partTitle: { type: 'string' },
-          alignment: { type: 'string', enum: ['Strong', 'Partial', 'Needs Review'] },
-          idealSummary: {
-            type: 'string',
-            description: 'A crisp 2-3 sentence model synthesis of what this part actually establishes.',
-          },
-          feedback: {
-            type: 'string',
-            description: 'Constructive comparison of the reader’s summary against the full text of this part.',
-          },
-          coveredAnchors: {
-            type: 'array',
-            items: { type: 'string' },
-            description:
-              'Up to 3 short verbatim phrases (4 to 14 words each, copied word-for-word from this part’s original text) representing ideas the reader successfully captured in their summary.',
-          },
-          missedAnchors: {
-            type: 'array',
-            items: { type: 'string' },
-            description:
-              'Up to 3 short verbatim phrases (4 to 14 words each, copied word-for-word from this part’s original text) representing important points the reader overlooked or missed.',
-          },
-        },
-        required: [
-          'partIndex',
-          'partTitle',
-          'alignment',
-          'idealSummary',
-          'feedback',
-          'coveredAnchors',
-          'missedAnchors',
-        ],
-      },
-    },
-    recommendations: {
-      type: 'array',
-      items: { type: 'string' },
-      description: '2 to 4 concrete, actionable reading comprehension habits for the reader’s next study.',
-    },
+const EVALUATION_JSON_CONTRACT = `{
+  "overallScore": 84,
+  "comprehensionLevel": "Deep Synthesis | Strong Understanding | Developing Grasp | Surface Reading",
+  "headlineVerdict": "One crisp editorial sentence summarizing the reader's grasp of the article.",
+  "overallConclusion": "Rich, honest 2 to 3 paragraph editorial conclusion separated by \\\\n\\\\n directly addressing the reader (\\"You...\\").",
+  "dimensions": {
+    "thesisAccuracy": { "score": 86, "note": "Concise evaluation note." },
+    "detailRetention": { "score": 80, "note": "Concise evaluation note." },
+    "ownWordsSynthesis": { "score": 88, "note": "Concise evaluation note." },
+    "logicalContinuity": { "score": 82, "note": "Concise evaluation note." }
   },
-  required: [
-    'overallScore',
-    'comprehensionLevel',
-    'headlineVerdict',
-    'overallConclusion',
-    'dimensions',
-    'strengths',
-    'missedConcepts',
-    'misconceptions',
-    'partComparisons',
-    'recommendations',
+  "strengths": ["Specific idea 1 captured accurately", "Specific idea 2 captured accurately"],
+  "missedConcepts": [
+    { "partIndex": 1, "concept": "Important omitted point", "whyItMatters": "Why it matters to the thesis." }
   ],
-};
+  "misconceptions": [
+    { "partIndex": 1, "userClaim": "Claim made by reader", "articleReality": "What the article actually states" }
+  ],
+  "partComparisons": [
+    {
+      "partIndex": 1,
+      "partTitle": "Part title",
+      "alignment": "Strong | Partial | Needs Review",
+      "idealSummary": "Crisp 2-3 sentence model synthesis of this part.",
+      "feedback": "Constructive comparison of the reader's summary against the full text of this part.",
+      "coveredAnchors": ["Short verbatim 4-14 word phrase from this part's original text that the reader captured"],
+      "missedAnchors": ["Short verbatim 4-14 word phrase from this part's original text that the reader missed"]
+    }
+  ],
+  "recommendations": ["Concrete reading habit 1", "Concrete reading habit 2"]
+}`;
 
-const VOCABULARY_SCHEMA = {
-  type: 'object',
-  properties: {
-    word: { type: 'string', description: 'The cleaned word or short phrase being defined.' },
-    partOfSpeech: { type: 'string', description: 'Concise grammatical role (e.g., noun, verb, adjective, phrase).' },
-    phonetic: { type: 'string', description: 'Simple readable pronunciation guide (e.g., /ˈfluː.ən.si/).' },
-    definition: { type: 'string', description: 'Clear, plain-English definition of the term.' },
-    contextualNuance: {
-      type: 'string',
-      description: '1–2 concise sentences explaining how the author specifically uses this word in the provided sentence.',
-    },
-    synonyms: {
-      type: 'array',
-      items: { type: 'string' },
-      description: '2 to 4 close contextual synonyms.',
-    },
-  },
-  required: ['word', 'partOfSpeech', 'phonetic', 'definition', 'contextualNuance', 'synonyms'],
-};
+const VOCABULARY_JSON_CONTRACT = `{
+  "word": "Cleaned word or short phrase",
+  "partOfSpeech": "noun | verb | adjective | adverb | phrase",
+  "phonetic": "/simple pronunciation/",
+  "definition": "Clear, plain-English definition of the term.",
+  "contextualNuance": "1-2 concise sentences explaining how the author specifically uses this word in the provided passage.",
+  "synonyms": ["synonym 1", "synonym 2", "synonym 3"]
+}`;
 
 function sanitizeSegmentedResponse(raw: Partial<SegmentedArticleResponse>): SegmentedArticleResponse {
   const rawParts = Array.isArray(raw.parts) ? raw.parts : [];
@@ -471,7 +378,7 @@ function sanitizeEvaluationResponse(
 async function startServer() {
   const app = express();
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -495,102 +402,115 @@ async function startServer() {
     },
     async (req, res) => {
       try {
-        if (!process.env.GEMINI_API_KEY) {
-          res.status(500).json({
-            error: 'GEMINI_API_KEY is not configured on the server. Please configure it in Settings > Secrets.',
-          });
-          return;
-        }
-
         const rawGranularity = (req.body?.granularity as string) || 'balanced';
         const granularity: ReadingGranularity =
           rawGranularity === 'focused' || rawGranularity === 'detailed'
             ? rawGranularity
             : 'balanced';
 
-        const granularityNote = getGranularityInstruction(granularity);
-        const systemInstruction =
-          'You are an exacting literary editor preparing articles for active reading comprehension study. ' +
-          'Extract the COMPLETE, authentic text of the article faithfully without summarizing or condensing the author’s prose. ' +
-          'Clean up PDF formatting artifacts (hyphenated line wraps, stray page numbers, running headers/footers), ' +
-          'preserve clear paragraph breaks using double newlines (\\n\\n), and partition the full article into logical, sequential reading parts. ' +
-          'Return valid JSON strictly conforming to the requested schema.';
-
-        let inputBlocks: Array<
-          | { type: 'document'; mime_type: 'application/pdf'; data: string }
-          | { type: 'text'; text: string }
-        >;
-
         if (req.file) {
+          // 1. Extract text directly from the PDF buffer using unpdf (fast, exact, zero AI quota)
+          let extractedPages: string[] = [];
+          let metaTitle = '';
+          let metaAuthor = '';
+
+          try {
+            const pdfData = new Uint8Array(req.file.buffer);
+            const pdfProxy = await getDocumentProxy(pdfData);
+            const [meta, textResult] = await Promise.all([
+              getMeta(pdfProxy).catch(() => null),
+              extractText(pdfProxy, { mergePages: false }),
+            ]);
+
+            if (meta?.info && typeof meta.info === 'object') {
+              const info = meta.info as unknown as Record<string, unknown>;
+              if (typeof info.Title === 'string') metaTitle = info.Title.trim();
+              if (typeof info.Author === 'string') metaAuthor = info.Author.trim();
+            }
+
+            if (Array.isArray(textResult.text)) {
+              extractedPages = textResult.text.map((p) => String(p ?? ''));
+            } else if (typeof textResult.text === 'string') {
+              extractedPages = [textResult.text];
+            }
+          } catch (pdfErr) {
+            console.warn('Direct PDF text extraction failed, trying AI OCR fallback:', pdfErr);
+          }
+
+          const combinedLength = extractedPages.join(' ').replace(/\s+/g, ' ').trim().length;
+
+          if (combinedLength >= 40) {
+            const segmented = segmentArticleLocally({
+              pages: extractedPages,
+              titleHint: metaTitle,
+              authorHint: metaAuthor,
+              fileName: req.file.originalname,
+              granularity,
+            });
+            res.json(segmented);
+            return;
+          }
+
+          // 2. Scanned / image-only PDF fallback using Gemini OCR
+          if (!process.env.GEMINI_API_KEY) {
+            res.status(422).json({
+              error:
+                'This PDF appears to contain scanned images rather than selectable text, and no AI OCR key is configured.',
+            });
+            return;
+          }
+
           const base64Pdf = req.file.buffer.toString('base64');
           const fileTitleHint = req.file.originalname.replace(/\.pdf$/i, '');
-          inputBlocks = [
-            {
-              type: 'document',
-              mime_type: 'application/pdf',
-              data: base64Pdf,
-            },
-            {
-              type: 'text',
-              text:
-                `Extract the full readable article text from this PDF (filename hint: "${fileTitleHint}") ` +
-                `and divide it into cohesive sequential sections for close reading.\n\n` +
-                `Segmentation requirement: ${granularityNote}\n` +
-                `Important: Keep the author's real prose intact inside each part's "content" field so the user can read the actual article in full. ` +
-                `Do not omit paragraphs or rewrite the text into a summary.`,
-            },
-          ];
-        } else {
-          const articleText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-          const customTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-          if (articleText.length < 200) {
-            res.status(400).json({
-              error: 'Please upload a PDF file or provide at least 200 characters of article text.',
-            });
-            return;
-          }
-          if (articleText.length > 150000) {
-            res.status(400).json({
-              error: 'Article text exceeds the 150,000-character limit. Please upload a shorter article.',
-            });
-            return;
-          }
+          const granularityNote = getGranularityInstruction(granularity);
+          const systemInstruction =
+            'You are an exacting literary editor preparing scanned PDF articles for active reading comprehension study. ' +
+            'Extract the COMPLETE, authentic text of the article faithfully without summarizing or condensing the author’s prose. ' +
+            'Clean up PDF formatting artifacts, preserve paragraph breaks using double newlines (\\n\\n), and partition into logical sequential parts.\n\n' +
+            'CRITICAL OUTPUT REQUIREMENT: Return ONLY a single valid JSON object (no markdown fences, no commentary) matching this structure:\n' +
+            SEGMENTATION_JSON_CONTRACT;
 
-          inputBlocks = [
-            {
-              type: 'text',
-              text:
-                `Prepare the following article for part-by-part reading comprehension study.\n` +
-                (customTitle ? `Suggested title: "${customTitle}"\n` : '') +
-                `Segmentation requirement: ${granularityNote}\n` +
-                `Keep the author's full original prose intact inside each part's "content" field (separated into paragraphs with \\n\\n). Do not condense the prose.\n\n` +
-                `--- ARTICLE TEXT ---\n${articleText}`,
-            },
-          ];
+          const rawOutput = await runGeminiInteraction({
+            input: [
+              { type: 'document', mime_type: 'application/pdf', data: base64Pdf },
+              {
+                type: 'text',
+                text:
+                  `Extract the full readable article text from this scanned PDF (filename hint: "${fileTitleHint}") ` +
+                  `and divide it into cohesive sequential sections.\n${granularityNote}\nOutput ONLY valid JSON.`,
+              },
+            ],
+            systemInstruction,
+          });
+
+          const parsed = extractJsonObject<Partial<SegmentedArticleResponse>>(rawOutput);
+          res.json(sanitizeSegmentedResponse(parsed));
+          return;
         }
 
-        const interaction = await withRetry(() =>
-          ai.interactions.create({
-            model: 'gemini-4-hydrogen',
-            input: inputBlocks,
-            system_instruction: systemInstruction,
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: SEGMENTATION_SCHEMA,
-            },
-          })
-        );
+        // Copy-pasted article text: fast, exact local structural segmentation
+        const articleText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+        const customTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
 
-        const rawJson = interaction.output_text?.trim();
-        if (!rawJson) {
-          throw new Error('The model returned an empty response while parsing the document.');
+        if (articleText.length < 30) {
+          res.status(400).json({
+            error: 'Please upload a PDF file or paste at least 30 characters of article text.',
+          });
+          return;
+        }
+        if (articleText.length > 150000) {
+          res.status(400).json({
+            error: 'Article text exceeds the 150,000-character limit. Please upload a shorter article.',
+          });
+          return;
         }
 
-        const parsed = JSON.parse(rawJson) as Partial<SegmentedArticleResponse>;
-        const sanitized = sanitizeSegmentedResponse(parsed);
-        res.json(sanitized);
+        const segmented = segmentArticleLocally({
+          rawText: articleText,
+          titleHint: customTitle,
+          granularity,
+        });
+        res.json(segmented);
       } catch (err) {
         console.error('Error in /api/articles/segment:', err);
         const formatted = formatGeminiError(err);
@@ -651,35 +571,23 @@ async function startServer() {
         'Judge genuine understanding—not surface word-matching. Reward accurate synthesis in the reader’s own words, ' +
         'point out specific arguments, evidence, or structural shifts they missed, gently correct any misreadings, ' +
         'and write a deeply insightful multi-paragraph conclusion explaining how well they understood the whole piece. ' +
-        'Be honest, specific, encouraging, and grounded strictly in the article text.';
+        'Be honest, specific, encouraging, and grounded strictly in the article text.\n\n' +
+        'CRITICAL OUTPUT REQUIREMENT: Return ONLY a single valid JSON object (no markdown fences, no commentary, no extra text) strictly matching this exact structure:\n' +
+        EVALUATION_JSON_CONTRACT;
 
       const prompt =
         `Article: "${title}" by ${author}\n\n` +
         `================ FULL ORIGINAL ARTICLE ================\n${fullArticleText}\n\n` +
         `================ READER'S PART-BY-PART SUMMARIES ================\n${userSummariesText}\n\n` +
         `Evaluate the reader's overall comprehension across the entire article and for each individual part (${normalizedParts.length} parts total). ` +
-        `Include a partComparison entry for every part from 1 to ${normalizedParts.length}.`;
+        `Include a partComparison entry for every part from 1 to ${normalizedParts.length}, including coveredAnchors and missedAnchors copied verbatim from each part's original text. Output ONLY valid JSON.`;
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          input: prompt,
-          system_instruction: systemInstruction,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: EVALUATION_SCHEMA,
-          },
-        })
-      );
+      const rawOutput = await runGeminiInteraction({
+        input: prompt,
+        systemInstruction,
+      });
 
-      const rawJson = interaction.output_text?.trim();
-      if (!rawJson) {
-        throw new Error('The model returned an empty evaluation response.');
-      }
-
-      const parsed = JSON.parse(rawJson) as Partial<EvaluationResult>;
+      const parsed = extractJsonObject<Partial<EvaluationResult>>(rawOutput);
       const sanitized = sanitizeEvaluationResponse(parsed, normalizedParts.length);
       res.json(sanitized);
     } catch (err) {
@@ -707,31 +615,18 @@ async function startServer() {
         return;
       }
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          input:
-            `Define the selected term "${word}" as it appears in the article "${articleTitle}".\n` +
-            (contextSentence ? `Surrounding passage: "${contextSentence}"\n` : '') +
-            `Provide a crisp dictionary definition, simple pronunciation, contextual nuance in this specific passage, and 2–4 contextual synonyms.`,
-          system_instruction:
-            'You are a scholarly literary lexicographer assisting an active reader. Be crisp, accurate, and directly tied to the passage context.',
-          generation_config: { thinking_level: 'low' },
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: VOCABULARY_SCHEMA,
-          },
-        })
-      );
+      const rawOutput = await runGeminiInteraction({
+        input:
+          `Define the selected term "${word}" as it appears in the article "${articleTitle}".\n` +
+          (contextSentence ? `Surrounding passage: "${contextSentence}"\n` : '') +
+          `Provide a crisp dictionary definition, simple pronunciation, contextual nuance in this specific passage, and 2–4 contextual synonyms. Output ONLY valid JSON.`,
+        systemInstruction:
+          'You are a scholarly literary lexicographer assisting an active reader. Be crisp, accurate, and directly tied to the passage context.\n\n' +
+          'CRITICAL OUTPUT REQUIREMENT: Return ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact structure:\n' +
+          VOCABULARY_JSON_CONTRACT,
+      });
 
-      const rawJson = interaction.output_text?.trim();
-      if (!rawJson) {
-        throw new Error('Could not generate a definition right now.');
-      }
-
-      const parsed = JSON.parse(rawJson);
+      const parsed = extractJsonObject<Record<string, unknown>>(rawOutput);
       res.json({
         word: truncate(parsed?.word, 120, word),
         partOfSpeech: truncate(parsed?.partOfSpeech, 40, 'term'),

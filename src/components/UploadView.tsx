@@ -66,8 +66,8 @@ export function UploadView({ onBack, onArticleReady }: UploadViewProps) {
       setError('Please choose a PDF file to upload.');
       return;
     }
-    if (sourceTab === 'text' && pastedText.trim().length < 200) {
-      setError('Please paste at least 200 characters of article text to segment.');
+    if (sourceTab === 'text' && pastedText.trim().length < 30) {
+      setError('Please paste at least 30 characters of article text to segment.');
       return;
     }
 
@@ -99,19 +99,32 @@ export function UploadView({ onBack, onArticleReady }: UploadViewProps) {
         });
       }
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || 'Could not process the article.');
+      const rawBody = await response.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      } catch {
+        throw new Error(
+          response.ok
+            ? 'Received an unexpected response from the server. Please try again.'
+            : `Server error (${response.status}). Please try again.`
+        );
       }
 
-      setProcessingStage('Saving reading project to your personal library…');
+      if (!response.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Could not process the article.'
+        );
+      }
+
+      setProcessingStage('Saving reading project to this device…');
       await onArticleReady({
-        article: data as SegmentedArticleResponse,
+        article: data as unknown as SegmentedArticleResponse,
         sourceType: sourceTab,
         fileName:
           sourceTab === 'pdf' && selectedFile
             ? selectedFile.name
-            : `${(pastedTitle.trim() || data.title || 'article').slice(0, 60)}.txt`,
+            : `${(pastedTitle.trim() || String(data.title || 'article')).slice(0, 60)}.txt`,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Something went wrong while preparing the study.');
